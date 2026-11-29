@@ -1,17 +1,18 @@
 """
-ui.py -- Hey Neo terminal UI
+ui.py -- Hey Neo immersive terminal UI
 
 Owns ALL visual rendering:
   - Matrix-decode intro animation (left-to-right, character-depth staging)
   - Thinking / tool-call trace panel with live reasoning token stream
   - Two-phase streaming: Phase A (trace) commits permanently, Phase B (response) follows
+  - Chat history persistence via ingest_chat_turn
   - Input prompt with separator
-  - Exit panel
+  - Exit panel with session stats
 
 Entry points:
-  python main.py          -> real agent (build_agent + rewrite_query), live streaming
-  python ui.py            -> same
-  python ui.py --mock     -> demo only (no Ollama, animated mock)
+  python ui.py            -> full immersive terminal UI with streaming
+  python ui.py --mock     -> demo only (no API calls, animated mock)
+  python main.py          -> plain text mode, no UI elements
 """
 
 import sys
@@ -29,6 +30,8 @@ from rich.panel import Panel
 from rich.rule import Rule
 from rich.text import Text
 from rich.theme import Theme
+from rich.table import Table
+from rich.columns import Columns
 from rich import box
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -47,6 +50,10 @@ NEO_THEME = Theme({
     "neo.err":       "color(203)",
     "neo.sep":       "color(237)",
     "neo.shadow":    "color(57) dim",
+    "neo.model":     "bold color(45)",
+    "neo.stat":      "color(109)",
+    "neo.stat.val":  "bold color(159)",
+    "neo.rewrite":   "dim italic color(109)",
 })
 
 console = Console(theme=NEO_THEME, highlight=False)
@@ -62,7 +69,7 @@ _LOGO_LINES = [
     "  ██║ ╚████║███████╗╚██████╔╝",
     "  ╚═╝  ╚═══╝╚══════╝ ╚═════╝ ",
 ]
-_TAGLINE = "  Your local Linux intelligence. Powered by Ollama."
+_TAGLINE = "  Your local Linux intelligence."
 _GLITCH  = list("█▓▒░▄▀■□▪▫◆◇○●▲▼◀▶╔╗╚╝║═╠╣╦╩╬┌┐└┘│─≡≈∑∞")
 
 EXIT_COMMANDS = {"/exit", "/quit", "exit", "quit"}
@@ -120,7 +127,7 @@ def animate_intro() -> None:
 
     console.print(
         Panel(
-            "[neo.hint]Ask anything about your system -- packages, hardware, services, configs.\n"
+            "[neo.hint]Ask anything about your system — packages, hardware, services, configs.\n"
             "Type [bold color(51)]/exit[/bold color(51)] to quit.[/neo.hint]",
             border_style="color(57)",
             box=box.ROUNDED,
@@ -152,6 +159,8 @@ _STEP_STYLE = {
     "tool":  ("⚡", "neo.tool"),
     "done":  ("❆", "neo.ok"),
     "error": ("✗", "neo.err"),
+    "rewrite": ("✎", "neo.rewrite"),
+    "model": ("◈", "neo.model"),
 }
 
 
@@ -163,6 +172,54 @@ class _MockStep(TypedDict, total=False):
 
 
 _MAX_REASON = 500  # sliding window: show last N chars of reasoning text
+
+# ── Loading animation frames ──
+# Cycles through these while waiting for the first token from the model.
+_LOADING_FRAMES = [
+    "  ◆  ░░░░░░░░░░  ",
+    "  ◆  ▒░░░░░░░░░  ",
+    "  ◆  ▓▒░░░░░░░░  ",
+    "  ◆  █▓▒░░░░░░░  ",
+    "  ◆  ░█▓▒░░░░░░  ",
+    "  ◆  ░░█▓▒░░░░░  ",
+    "  ◆  ░░░█▓▒░░░░  ",
+    "  ◆  ░░░░█▓▒░░░  ",
+    "  ◆  ░░░░░█▓▒░░  ",
+    "  ◆  ░░░░░░█▓▒░  ",
+    "  ◆  ░░░░░░░█▓▒  ",
+    "  ◆  ░░░░░░░░█▓  ",
+    "  ◆  ░░░░░░░░░█  ",
+    "  ◆  ░░░░░░░░░░  ",
+]
+_LOADING_TIPS = [
+    "Searching local indexes...",
+    "Querying knowledge base...",
+    "Analyzing your system context...",
+    "Routing to best tool...",
+    "Processing your question...",
+]
+
+
+def _build_loading(frame_idx: int, elapsed: float) -> Text:
+    """Build the animated loading indicator shown while waiting for first token."""
+    out = Text()
+    frame = _LOADING_FRAMES[frame_idx % len(_LOADING_FRAMES)]
+    out.append(frame, style="neo.think.hdr")
+    out.append("\n\n", style="neo.think.txt")
+
+    # Rotate tips every 3 seconds
+    tip_idx = int(elapsed / 3.0) % len(_LOADING_TIPS)
+    out.append("  ┊ ", style="neo.sep")
+    out.append(_LOADING_TIPS[tip_idx], style="neo.think.txt dim")
+    out.append("\n")
+
+    # Show elapsed time after 2 seconds
+    if elapsed >= 2.0:
+        out.append("  ┊ ", style="neo.sep")
+        out.append(f"{elapsed:.1f}s", style="dim")
+        out.append("\n")
+
+    return out
 
 
 def _build_thinking(steps: list, reasoning: str = "") -> Text:
@@ -280,11 +337,38 @@ def show_response(response: str) -> None:
 # Exit
 # ─────────────────────────────────────────────────────────────────────────────
 
-def show_exit() -> None:
+def _format_duration(seconds: float) -> str:
+    """Format seconds into a human-readable duration string."""
+    if seconds < 60:
+        return f"{seconds:.0f}s"
+    minutes = int(seconds // 60)
+    secs    = int(seconds % 60)
+    if minutes < 60:
+        return f"{minutes}m {secs}s"
+    hours = int(minutes // 60)
+    mins  = minutes % 60
+    return f"{hours}h {mins}m"
+
+
+def show_exit(turn_count: int = 0, session_start: float | None = None) -> None:
     console.print()
+
+    # Build session stats line
+    stats_line = ""
+    if turn_count > 0 or session_start is not None:
+        parts = []
+        if turn_count > 0:
+            parts.append(f"[neo.stat.val]{turn_count}[/neo.stat.val] [neo.stat]{'turn' if turn_count == 1 else 'turns'}[/neo.stat]")
+        if session_start is not None:
+            elapsed = time.time() - session_start
+            parts.append(f"[neo.stat.val]{_format_duration(elapsed)}[/neo.stat.val] [neo.stat]session[/neo.stat]")
+        stats_line = "  ".join(parts) + "\n"
+
     console.print(
         Panel(
-            "[neo.exit]Session ended.[/neo.exit]\n[neo.hint]Stay curious. -- Neo[/neo.hint]",
+            f"{stats_line}"
+            "[neo.exit]Session ended.[/neo.exit]\n"
+            "[neo.hint]Stay curious. — Neo[/neo.hint]",
             border_style="color(196)",
             box=box.ROUNDED,
             padding=(0, 2),
@@ -314,9 +398,69 @@ def thinking_spinner(message: str = "Neo is thinking..."):
 def _run_real_mode() -> None:
     from langchain_core.messages import AIMessageChunk
     from agents import build_agent
-    from tools import rewrite_query
+    from tools import rewrite_query, set_approval_handler
+    # from ingest.ingest_chat import ingest_chat_turn  # paused for now
 
+    active_live: Live | None = None
+
+    def _ui_command_approval(command: str, verdict: str, reason: str) -> bool:
+        """Pause any active Rich Live display, prompt the user for permission, and resume."""
+        if active_live is not None:
+            active_live.stop()
+        try:
+            badge = "[neo.ok]SAFE READ-ONLY[/neo.ok]" if verdict == "allow" else "[neo.tool]NEEDS REVIEW[/neo.tool]"
+            console.print()
+            console.print(
+                Panel(
+                    f"[bold white]Command:[/bold white] [neo.tool]{command}[/neo.tool]\n"
+                    f"[bold white]Status:[/bold white]  {badge} [dim]({reason})[/dim]",
+                    title="[neo.tool]  ⚠ Command Permission Request  [/neo.tool]",
+                    border_style="color(214)",
+                    box=box.ROUNDED,
+                    padding=(0, 2),
+                )
+            )
+            answer = console.input("[neo.prompt]  Allow execution? (y/N) > [/neo.prompt]").strip().lower()
+            console.print()
+            return answer in {"y", "yes"}
+        finally:
+            if active_live is not None:
+                active_live.start()
+
+    set_approval_handler(_ui_command_approval)
     animate_intro()
+
+    session_start = time.time()
+    turn_count    = 0
+    agent         = None   # lazy-built on first query
+    chat_turns: list[tuple[str, str]] = []
+
+    def _prompt_save_session() -> None:
+        if not chat_turns:
+            return
+        try:
+            answer = console.input(
+                "[neo.prompt]  Save this chat session to vector DB? (y/N) > [/neo.prompt]"
+            ).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            console.print()
+            return
+        if answer not in {"y", "yes"}:
+            return
+        from ingest.ingest_chat import ingest_chat_session
+        try:
+            with console.status(
+                "[neo.think.txt]  ◆  Saving chat session to Qdrant...[/neo.think.txt]",
+                spinner="dots",
+                spinner_style="color(99)",
+            ):
+                total_points, session_id = ingest_chat_session(chat_turns)
+            console.print(
+                f"  [neo.ok]❆  Saved {len(chat_turns)} turn(s) ({total_points} vector(s)) "
+                f"to chat_history (session {session_id[:8]}).[/neo.ok]"
+            )
+        except Exception as exc:
+            console.print(f"  [neo.err]✗  Failed to save chat session: {exc}[/neo.err]")
 
     while True:
         try:
@@ -326,17 +470,28 @@ def _run_real_mode() -> None:
                 continue
 
             if is_exit_command(user_input):
-                show_exit()
+                _prompt_save_session()
+                show_exit(turn_count, session_start)
                 break
 
-            # Phase 1: rewrite query (qwen2.5:1.5b, fast) + build agent
+            turn_count += 1
+
+            # Phase 0: Rewrite query + build agent (once)
             with console.status(
                 "[neo.think.txt]  ◆  Neo is thinking...[/neo.think.txt]",
                 spinner="dots",
                 spinner_style="color(99)",
             ):
                 rewritten = rewrite_query(user_input)
-                agent     = build_agent()
+                if agent is None:
+                    agent = build_agent()
+
+            # Show rewritten query if it differs meaningfully
+            if rewritten.strip().lower() != user_input.strip().lower():
+                console.print(
+                    f"  [neo.rewrite]  ✎  Interpreted as: \"{rewritten[:100]}\"[/neo.rewrite]"
+                )
+                console.print()
 
             prompt = f"Question: {rewritten}"
             inputs = {"messages": [{"role": "user", "content": prompt}]}
@@ -345,23 +500,71 @@ def _run_real_mode() -> None:
             stream_iter     = iter(agent.stream(inputs, stream_mode="messages"))
             trace_steps:    list = []
             seen_tool_ids:  set  = set()
-            reasoning_text: str  = ""   # accumulated qwen3 thinking tokens
+            reasoning_text: str  = ""   # accumulated thinking tokens
             first_content:  str  = ""   # first answer chunk, bridges A → B
+            got_first_event = False      # tracks if any chunk has arrived yet
             # Tool-call arg accumulation: args stream in as JSON fragments
             # keyed by the tool's positional index in the tool_calls array.
             tool_idx_to_step: dict = {}  # index → position inside trace_steps
             tool_args_acc:    dict = {}  # index → accumulated raw JSON string
 
-            # ── Phase A: Thinking trace ───────────────────────────────────────
+            # ── Phase A: Loading animation → Thinking trace ───────────────────
+            # Starts with an animated loading bar. Once the first chunk arrives
+            # from the model, transitions into the full thinking trace panel.
             # Exits (and permanently commits) when first answer token arrives.
+            loading_start = time.time()
+            frame_idx     = 0
+
             with Live(
-                _think_panel(trace_steps, reasoning_text),
+                Panel(
+                    _build_loading(0, 0.0),
+                    border_style="color(99)",
+                    box=box.ROUNDED,
+                    padding=(0, 1),
+                ),
                 console=console,
-                refresh_per_second=20,
+                refresh_per_second=12,
                 transient=False,
             ) as live_trace:
+                active_live = live_trace
 
                 for chunk, metadata in stream_iter:
+
+                    # ── Filter: only process chunks from the model node ───────
+                    # Skip chunks from the "tools" node (raw tool output) to
+                    # avoid leaking verbose tool results into the trace panel.
+                    node_name = metadata.get("langgraph_node", "")
+                    if node_name == "tools":
+                        continue
+
+                    # ── Loading animation (before first meaningful event) ─────
+                    if not got_first_event:
+                        # Check if this chunk has anything meaningful
+                        has_reasoning = (
+                            hasattr(chunk, "additional_kwargs")
+                            and chunk.additional_kwargs
+                            and chunk.additional_kwargs.get("reasoning_content", "")
+                        )
+                        has_tool_call = bool(getattr(chunk, "tool_call_chunks", None))
+                        has_content   = bool(_chunk_text(getattr(chunk, "content", "") or ""))
+
+                        if has_reasoning or has_tool_call or has_content:
+                            got_first_event = True
+                            # Transition: replace loading with thinking panel
+                            live_trace.update(_think_panel(trace_steps, reasoning_text))
+                        else:
+                            # Still waiting — advance the loading animation
+                            elapsed = time.time() - loading_start
+                            frame_idx += 1
+                            live_trace.update(
+                                Panel(
+                                    _build_loading(frame_idx, elapsed),
+                                    border_style="color(99)",
+                                    box=box.ROUNDED,
+                                    padding=(0, 1),
+                                )
+                            )
+                            continue
 
                     # 1. Reasoning tokens — stream into dim monologue window
                     reasoning = ""
@@ -406,7 +609,7 @@ def _run_real_mode() -> None:
                                 detail = str(next(iter(parsed.values()), ""))
                             except (json.JSONDecodeError, StopIteration):
                                 # JSON not complete yet — show a clean partial preview
-                                detail = raw.lstrip('{" ').rstrip('"')
+                                detail = raw.lstrip('{"  ').rstrip('"')
                             detail = detail[:80].strip()
                             step_pos = tool_idx_to_step.get(idx)
                             if step_pos is not None and detail:
@@ -427,10 +630,13 @@ def _run_real_mode() -> None:
                         break
 
             # Trace panel permanently committed to terminal ↑
+            active_live = None
             console.print()
 
             # ── Phase B: Response streaming ───────────────────────────────────
-            # stream_iter continues from where Phase A stopped
+            # stream_iter continues from where Phase A stopped.
+            # Filter: only render chunks from the "model" node with real text
+            # content, skipping tool-call argument fragments and tool outputs.
             accumulated = first_content
             with Live(
                 _neo_panel(accumulated or "▋"),
@@ -443,16 +649,35 @@ def _run_real_mode() -> None:
                     live_resp.update(_neo_panel(accumulated))
 
                 for chunk, metadata in stream_iter:
+                    # Skip tool node output (raw tool results)
+                    if metadata.get("langgraph_node", "") == "tools":
+                        continue
                     content = _chunk_text(getattr(chunk, "content", "") or "")
-                    if content and isinstance(chunk, AIMessageChunk):
+                    # Only render actual text content, not tool-call arg chunks
+                    tc_chunks = getattr(chunk, "tool_call_chunks", None) or []
+                    if content and isinstance(chunk, AIMessageChunk) and not tc_chunks:
                         accumulated += content
                         live_resp.update(_neo_panel(accumulated))
 
             console.print()
 
+            if accumulated.strip():
+                chat_turns.append((user_input, accumulated))
+
         except KeyboardInterrupt:
-            show_exit()
+            _prompt_save_session()
+            show_exit(turn_count, session_start)
             break
+        except Exception as e:
+            console.print(
+                Panel(
+                    f"[neo.err]Error: {e}[/neo.err]",
+                    border_style="color(203)",
+                    box=box.ROUNDED,
+                    padding=(0, 2),
+                )
+            )
+            console.print()
 
 
 # ─────────────────────────────────────────────────────────────────────────────

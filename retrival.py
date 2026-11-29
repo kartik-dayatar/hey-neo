@@ -49,3 +49,20 @@ def package_search(query):
     payload = [p.payload for p in result.points]
 
     return payload
+
+
+def article_search(query: str, limit: int = 5):
+    query_vector = ollama.embeddings(model="mxbai-embed-large:latest", prompt=query)
+
+    result = qdrant.query_points(
+        collection_name="Similarity_search",
+        query=query_vector['embedding'],
+        query_filter=models.Filter(
+            must_not=[models.IsNullCondition(is_null=models.PayloadField(key="url"))]
+        ),
+        limit=limit,
+        with_payload=True,
+        with_vectors=False,
+    )
+
+    return [p.payload for p in result.points]

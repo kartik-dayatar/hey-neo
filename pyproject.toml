@@ -26,4 +26,5 @@ dependencies = [
     "rich>=15.0.0",
     # Data
     "pandas>=3.0.3",
+    "langsmith>=0.9.7",
 ]

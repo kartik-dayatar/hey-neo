@@ -164,6 +164,29 @@ def shell_config(path:str) -> dict:
         else:
             continue
 
+    def project_info(path:str) -> dict:
+        with open(path,'r') as file:
+            content = file.readlines()
+
+        text = []
+        chunk = {
+            "text":"project_info",
+            "payload":{}
+        }
+        temp_config=[]
+        for line in content:
+            if line.startswith("alias"):
+                word = line.split("=",1)
+                alias = word[0][6:]
+                conf = word[1]
+                temp_config.append(conf)
+                text.append(alias)
+            else:
+                continue
+        chunk["payload"] = {"alias":text,"config":temp_config,"source":"shell_config"}
+        chunk["text"] = " ".join(text)
+        return chunk
+
     chunk["payload"] = {"alias":text,"config":temp_config,"source":"shell_config"}
     chunk["text"] = " ".join(text)
     return chunk
@@ -175,6 +198,7 @@ chunks.extend(apt_manual("../docs/apt_manual.txt"))
 chunks.extend(python_package("../docs/python_packages.txt"))
 chunks.extend(flatpak_package("../docs/flatpak_packages.txt"))
 chunks.extend(conda_info("../docs/conda_info.txt"))
+#chunks.extend(project_info("../docs/projects_info.txt"))
 chunks.append(shell_config("../docs/shell_config.txt"))
 
 #building corpus for BM25

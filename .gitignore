@@ -5,3 +5,7 @@ docs/*
 .env
 .semgrepignore
 qdrant_storage/*
+command_audit.log
+__pycache__/
+ingest/__pycache__/
+.vscode/

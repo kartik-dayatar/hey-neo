@@ -1,14 +1,28 @@
+"""
+main.py -- Hey Neo plain-text mode (no Rich UI)
+
+A minimal REPL that runs the same agent and tools as ui.py but without
+any visual flair: no animations, no Rich panels, no streaming display.
+Just raw text input/output.  Useful for piping, scripting, or low-bandwidth
+SSH sessions.
+
+Entry point:
+  python main.py          -> plain text REPL
+  python ui.py            -> full immersive terminal UI
+"""
+
 from agents import build_agent
 from tools import rewrite_query
-from ingest.ingest_chat import ingest_chat_turn
+from ingest.ingest_chat import ingest_chat_session
 
 from langchain_core.messages import HumanMessage, AIMessage
 
 print("\nWhat the problem dude neo is here......! \n")
-print("="*100)
+print("=" * 100)
 agent = build_agent()
 
 chat_memory = []
+chat_turns: list[tuple[str, str]] = []
 
 
 def prep_chat_save() -> str:
@@ -25,8 +39,8 @@ while True:
     if query.lower() in {"exit", "quit"}:
         break
 
-    rewritten = rewrite_query(query)
-    prompt = f"Question: {rewritten}"
+    #rewritten = rewrite_query(query)
+    prompt = f"Question: {query}"
 
     chat_memory.append(HumanMessage(prompt))
 
@@ -44,12 +58,15 @@ while True:
     print(f"\n{text}\n")
 
     chat_memory.append(AIMessage(text))
-
-    # Persist this turn to the chat_history Qdrant collection
-    ingest_chat_turn(user_input=query, neo_response=text)
+    chat_turns.append((query, text))
 
 
 print("Have a great time...")
-save = input("Want to save chat? (y/n): ")
-if save.strip().lower() == "y":
-    print(prep_chat_save())
+if chat_turns:
+    save = input("Want to save this chat session to vector DB? (y/N): ")
+    if save.strip().lower() in {"y", "yes"}:
+        try:
+            total_points, session_id = ingest_chat_session(chat_turns)
+            print(f"Saved {len(chat_turns)} turn(s) ({total_points} vector(s)) to chat_history (session {session_id[:8]}).")
+        except Exception as exc:
+            print(f"Failed to save chat session: {exc}")

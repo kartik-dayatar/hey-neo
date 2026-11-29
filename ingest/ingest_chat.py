@@ -111,7 +111,11 @@ def _embed(text: str) -> list[float]:
 # Core public function
 # ──────────────────────────────────────────────────────────────────────────────
 
-def ingest_chat_turn(user_input: str, neo_response: str) -> None:
+def ingest_chat_turn(
+    user_input: str,
+    neo_response: str,
+    session_id: str | None = None,
+) -> int:
     """
     Vectorise and upsert one chat turn (user + Neo) into Qdrant.
 
@@ -119,13 +123,10 @@ def ingest_chat_turn(user_input: str, neo_response: str) -> None:
     and stored with a shared `turn_id` so they can be linked at
     retrieval time.
 
-    Args:
-        user_input  : The raw query the user typed.
-        neo_response: The final answer Neo produced (accumulated string
-                      from the Phase-B stream in ui.py).
+    Returns the number of points upserted.
     """
     if not user_input.strip() and not neo_response.strip():
-        return
+        return 0
 
     turn_id = str(uuid.uuid4())
     qdrant  = _get_client()
@@ -145,19 +146,21 @@ def ingest_chat_turn(user_input: str, neo_response: str) -> None:
             chunks = [text.strip()]
 
         for idx, chunk in enumerate(chunks):
-            print(f"[chat ingest] role={role} chunk={idx} words={len(chunk.split())}")
             vector = _embed(chunk)
+            payload = {
+                "role":      role,
+                "text":      chunk,
+                "turn_id":   turn_id,
+                "chunk_idx": idx,
+                "source":    "chat_history",
+            }
+            if session_id:
+                payload["session_id"] = session_id
             points.append(
                 PointStruct(
                     id=str(uuid.uuid4()),
                     vector=vector,
-                    payload={
-                        "role":      role,
-                        "text":      chunk,
-                        "turn_id":  turn_id,
-                        "chunk_idx": idx,
-                        "source":    "chat_history",
-                    },
+                    payload=payload,
                 )
             )
 
@@ -167,4 +170,24 @@ def ingest_chat_turn(user_input: str, neo_response: str) -> None:
             points=points,
             wait=True,
         )
-        print(f"[chat ingest] upserted {len(points)} point(s) for turn {turn_id}")
+    return len(points)
+
+
+def ingest_chat_session(turns: list[tuple[str, str]]) -> tuple[int, str]:
+    """Vectorise and upsert an entire chat session into Qdrant `chat_history`.
+
+    Args:
+        turns: List of (user_input, neo_response) pairs from the session.
+
+    Returns:
+        (total_points_upserted, session_id)
+    """
+    session_id = str(uuid.uuid4())
+    total_points = 0
+    for user_input, neo_response in turns:
+        total_points += ingest_chat_turn(
+            user_input=user_input,
+            neo_response=neo_response,
+            session_id=session_id,
+        )
+    return total_points, session_id
