@@ -100,7 +100,7 @@ TOOLS = [
     package_search_tool,
     article_search_tool,
     deep_web_search,
-    command_execution,
+    #command_execution,
 ]
 
 
