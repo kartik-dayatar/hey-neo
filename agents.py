@@ -100,7 +100,7 @@ TOOLS = [
     package_search_tool,
     article_search_tool,
     deep_web_search,
-    #command_execution,
+    command_execution,
 ]
 
 
@@ -114,7 +114,7 @@ def _make_llm(model: str) -> ChatGoogleGenerativeAI:
     )
 
 
-def build_agent(chat_model: str = "gemini-3.5-flash", fallback_models: list[str] | None = None):
+def build_agent(chat_model: str = "gemini-3.5-flash-lite", fallback_models: list[str] | None = None):
     fallback_models = FALLBACK_MODELS if fallback_models is None else fallback_models
     fallbacks = [m for m in fallback_models if m != chat_model]
 
